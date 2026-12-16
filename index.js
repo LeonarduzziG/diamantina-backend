@@ -130,6 +130,9 @@ async function enviarEmailPedido(pedido) {
       telefono: pedido.telefono || "No especificado",
       email_cliente: pedido.email || "No especificado",
       direccion: pedido.direccion || "No especificada",
+      sucursal: pedido.sucursal
+        ? (pedido.sucursal + (pedido.sucursalCode ? " [" + pedido.sucursalCode + "]" : ""))
+        : "—",
       cp: pedido.cpDestino || "No especificado",
       tipo_envio: pedido.tipoEnvio || "No especificado",
       observaciones: observacionesFull,
