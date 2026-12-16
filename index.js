@@ -216,32 +216,7 @@ async function getCorreoToken() {
   return _correoToken;
 }
 
-// ── ANDREANI ─────────────────────────────────────────────────────────────────
-const ANDREANI_USER = process.env.ANDREANI_USER;
-const ANDREANI_PASS = process.env.ANDREANI_PASS;
-const ANDREANI_CP_ORIGEN = process.env.ANDREANI_CP_ORIGEN || "1712";
-const ANDREANI_CONTRATO = process.env.ANDREANI_CONTRATO || "";
-const ANDREANI_SANDBOX = process.env.ANDREANI_SANDBOX !== "false";
-const ANDREANI_BASE = ANDREANI_SANDBOX
-  ? "https://apis-sandbox.andreani.com"
-  : "https://apis.andreani.com";
-
-let _andreaniToken = null;
-let _andreaniTokenTs = 0;
-
-async function getAndreaniToken() {
-  const ahora = Date.now();
-  if (_andreaniToken && ahora - _andreaniTokenTs < 23 * 60 * 60 * 1000) {
-    return _andreaniToken;
-  }
-  const res = await axios.post(
-    `${ANDREANI_BASE}/v1/login`, {},
-    { auth: { username: ANDREANI_USER, password: ANDREANI_PASS }, timeout: 8000 }
-  );
-  _andreaniToken = res.headers["x-authorization-token"] || res.data.token;
-  _andreaniTokenTs = ahora;
-  return _andreaniToken;
-}
+// ── ANDREANI: eliminado. La tienda opera solo con Correo Argentino. ───────────
 
 // ── STOCK ────────────────────────────────────────────────────────────────────
 // Usa una transacción para que dos compras simultáneas no se pisen.
@@ -480,6 +455,8 @@ function armarPedido(pedido, tot, extra) {
     email: txt(pedido.email, 120),
     cpDestino: txt(pedido.cpDestino, 10),
     direccion: txt(pedido.direccion, 200),
+    sucursal: txt(pedido.sucursal, 200),
+    sucursalCode: txt(pedido.sucursalCode, 40),
     tipoEnvio: txt(pedido.tipoEnvio, 20),
     observaciones: txt(pedido.observaciones, 500),
     items: tot.items,
@@ -685,43 +662,6 @@ app.post("/bajar-stock", requireAdmin, async (req, res) => {
   }
 });
 
-// ── ANDREANI COTIZAR ─────────────────────────────────────────────────────────
-app.post("/andreani-cotizar", limiteCompra, async (req, res) => {
-  try {
-    if (!ANDREANI_USER || !ANDREANI_PASS) {
-      return res.status(503).json({ error: "Credenciales Andreani no configuradas" });
-    }
-    const { cpDestino, peso = 0.3, largo = 20, ancho = 15, alto = 5 } = req.body;
-    if (!cpDestino) return res.status(400).json({ error: "cpDestino requerido" });
-    const token = await getAndreaniToken();
-    const bultos = [{ peso, volumen: largo * ancho * alto }];
-    const params = new URLSearchParams({
-      cpOrigen: ANDREANI_CP_ORIGEN,
-      cpDestino: String(cpDestino).trim(),
-      contrato: ANDREANI_CONTRATO,
-      bultos: JSON.stringify(bultos),
-    });
-    const cotizacion = await axios.get(`${ANDREANI_BASE}/v1/tarifas?${params}`, {
-      headers: { "x-authorization-token": token },
-      timeout: 8000,
-    });
-    const data = cotizacion.data;
-    let precio = null, nombre = "Andreani", plazo = null;
-    if (Array.isArray(data) && data.length > 0) {
-      const ordenados = data.sort((a, b) => (a.tarifaConIva || 0) - (b.tarifaConIva || 0));
-      const opcion = ordenados[0];
-      precio = Math.round(opcion.tarifaConIva || opcion.precio || 0);
-      nombre = opcion.descripcion || "Andreani Estándar";
-      plazo = opcion.plazoDeEntrega || null;
-    }
-    if (!precio) return res.status(404).json({ error: "No se pudo obtener precio" });
-    res.json({ precio, nombre, plazo });
-  } catch (err) {
-    console.error("Andreani error:", err?.response?.data || err.message);
-    res.status(500).json({ error: "No se pudo cotizar con Andreani" });
-  }
-});
-
 // ── CORREO ARGENTINO COTIZAR ──────────────────────────────────────────────────
 // Acepta { cpDestino, peso?, largo?, ancho?, alto? } y devuelve las opciones
 // Clásico y Expreso con precio en ARS, o un error si la API no responde.
@@ -802,6 +742,84 @@ app.post("/correo-cotizar", limiteCompra, async (req, res) => {
   }
 });
 
+// ── CORREO ARGENTINO: SUCURSALES / PUNTOS DE RETIRO ───────────────────────────
+// Lista las agencias (sucursales y puntos Paq.ar) de una provincia, usando la API
+// MiCorreo (GET /agencies?provinceCode=<letra>). Devuelve solo las activas que
+// reciben paquetes, ordenadas por cercanía al CP del cliente.
+const _agenciasCache = {}; // { provinceCode: { ts, data } }
+const AGENCIAS_TTL = 6 * 60 * 60 * 1000; // 6 h (las sucursales casi no cambian)
+
+async function getCorreoAgencies(provinceCode) {
+  const pc = String(provinceCode || "").trim().toUpperCase();
+  if (!/^[A-Z]$/.test(pc)) throw new ErrorCliente("Provincia inválida.");
+  const cached = _agenciasCache[pc];
+  if (cached && Date.now() - cached.ts < AGENCIAS_TTL) return cached.data;
+  const token = await getCorreoToken();
+  try { await resolverCustomerId(); } catch (e) {} // asegura el contexto de cliente (evita 402)
+  const r = await axios.get(
+    `${CORREO_BASE}/agencies?provinceCode=${encodeURIComponent(pc)}`,
+    { headers: { Authorization: `Bearer ${token}` }, timeout: 10000 }
+  );
+  // La API devuelve un array directo (antes era { agencies: [...] })
+  const data = Array.isArray(r.data) ? r.data
+    : (r.data && Array.isArray(r.data.agencies) ? r.data.agencies : []);
+  _agenciasCache[pc] = { ts: Date.now(), data };
+  return data;
+}
+
+app.post("/correo-sucursales", limiteCompra, async (req, res) => {
+  try {
+    if (!CORREO_USER || !CORREO_PASS) {
+      return res.status(503).json({ error: "Credenciales Correo no configuradas" });
+    }
+    const provinceCode = String((req.body && req.body.provinceCode) || "").trim().toUpperCase();
+    const cp = String((req.body && req.body.cp) || "").replace(/\D/g, "").slice(0, 4);
+    if (!/^[A-Z]$/.test(provinceCode)) {
+      return res.status(400).json({ error: "provinceCode requerido (una letra, ej: B)" });
+    }
+
+    let agencias = await getCorreoAgencies(provinceCode);
+    if (!Array.isArray(agencias)) agencias = [];
+
+    // Solo activas y que puedan recibir paquetes
+    agencias = agencias.filter(a =>
+      a && a.status === "ACTIVE" && (!a.services || a.services.packageReception !== false)
+    );
+
+    const compactas = agencias.map(a => {
+      const loc = (a.location && a.location.address) || {};
+      const calle = [loc.streetName, loc.streetNumber].filter(Boolean).join(" ");
+      const direccion = [calle, loc.locality || loc.city].filter(Boolean).join(", ");
+      return {
+        code: a.code || "",
+        name: a.name || "Sucursal",
+        direccion,
+        localidad: loc.locality || loc.city || "",
+        cp: String(loc.postalCode || "").replace(/\D/g, "").slice(0, 4),
+        pickup: !!(a.services && a.services.pickupAvailability)
+      };
+    });
+
+    // Orden: las de CP más cercano al del cliente primero; si no hay CP, por nombre
+    if (cp) {
+      const n = Number(cp);
+      compactas.sort((x, y) => {
+        const dx = x.cp ? Math.abs(Number(x.cp) - n) : 1e9;
+        const dy = y.cp ? Math.abs(Number(y.cp) - n) : 1e9;
+        return dx - dy;
+      });
+    } else {
+      compactas.sort((x, y) => x.name.localeCompare(y.name));
+    }
+
+    res.json({ opciones: compactas.slice(0, 60) });
+  } catch (e) {
+    // Si el token expiró, limpiarlo para el próximo intento
+    if (e && e.response && e.response.status === 401) { _correoToken = null; _correoTokenTs = 0; }
+    responderError(res, e, "Error listando sucursales de Correo:");
+  }
+});
+
 // ── PRODUCT PREVIEW (para WhatsApp/redes sociales) ──────────────────────────
 app.get("/p/:id", async (req, res) => {
   const id = req.params.id;
@@ -858,7 +876,6 @@ app.get("/", (req, res) =>
     status: "OK",
     service: "Diamantina Backend v4",
     firebase: db ? "conectado" : "NO conectado",
-    andreani: ANDREANI_SANDBOX ? "sandbox" : "producción",
     correo: CORREO_BASE.includes("apitest") ? "sandbox" : "producción",
     mp: process.env.ACCESS_TOKEN ? "configurado" : "NO configurado",
     email: EMAILJS_PRIVATE_KEY ? "configurado" : "NO configurado",
