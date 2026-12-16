@@ -755,11 +755,21 @@ async function getCorreoAgencies(provinceCode) {
   const cached = _agenciasCache[pc];
   if (cached && Date.now() - cached.ts < AGENCIAS_TTL) return cached.data;
   const token = await getCorreoToken();
-  try { await resolverCustomerId(); } catch (e) {} // asegura el contexto de cliente (evita 402)
-  const r = await axios.get(
-    `${CORREO_BASE}/agencies?provinceCode=${encodeURIComponent(pc)}`,
-    { headers: { Authorization: `Bearer ${token}` }, timeout: 10000 }
-  );
+  let customerId = null;
+  try { customerId = await resolverCustomerId(); } catch (e) {} // contexto de cliente (evita 402)
+  const base = `${CORREO_BASE}/agencies?provinceCode=${encodeURIComponent(pc)}`;
+  const headers = { Authorization: `Bearer ${token}` };
+  let r;
+  try {
+    r = await axios.get(base, { headers, timeout: 10000 });
+  } catch (e1) {
+    // Algunas cuentas exigen el customerId también en la query ("Customer ID no válido")
+    if (customerId) {
+      r = await axios.get(`${base}&customerId=${encodeURIComponent(customerId)}`, { headers, timeout: 10000 });
+    } else {
+      throw e1;
+    }
+  }
   // La API devuelve un array directo (antes era { agencies: [...] })
   const data = Array.isArray(r.data) ? r.data
     : (r.data && Array.isArray(r.data.agencies) ? r.data.agencies : []);
@@ -814,9 +824,20 @@ app.post("/correo-sucursales", limiteCompra, async (req, res) => {
 
     res.json({ opciones: compactas.slice(0, 60) });
   } catch (e) {
-    // Si el token expiró, limpiarlo para el próximo intento
     if (e && e.response && e.response.status === 401) { _correoToken = null; _correoTokenTs = 0; }
-    responderError(res, e, "Error listando sucursales de Correo:");
+    console.error("Error listando sucursales de Correo:",
+      e && e.response && e.response.status, (e && e.response && e.response.data) || e.message);
+    if (e instanceof ErrorCliente) return res.status(400).json({ error: e.message });
+    // DIAGNÓSTICO TEMPORAL: devolvemos el detalle del error de Correo (sin secretos)
+    // para poder verlo en la consola. El front cae al fallback igual (opciones vacías).
+    return res.status(200).json({
+      opciones: [],
+      debug: {
+        status: (e && e.response && e.response.status) || null,
+        correo: (e && e.response && e.response.data) || null,
+        message: (e && e.message) || null
+      }
+    });
   }
 });
 
